@@ -128,6 +128,87 @@ The round runs to completion before the next one is scheduled — the interval i
 the gap *after* a round, not a fixed tick, so a slow round delays the next one
 instead of overlapping with it.
 
+## When an alert fires
+
+Alerts are edge-triggered, never level-triggered: an event is emitted the moment a
+state boundary is crossed, and silence means "nothing changed", not "nothing is
+wrong". A node that has been down for six hours produces no output at all.
+
+### Node state machine
+
+The subtlety worth reading twice: a node that has failed a few probes is **still
+recorded as `healthy`**. Only crossing `failure_threshold` flips the stored status,
+and only that crossing pages anyone.
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Healthy
+
+    state "Healthy<br/>status=healthy, count=0" as Healthy
+    state "Failing<br/>status=healthy, 0 < count < threshold" as Failing
+    state "Unhealthy<br/>status=unhealthy" as Unhealthy
+
+    Healthy --> Failing: probe fails
+    Failing --> Failing: probe fails, still below threshold
+    Failing --> Unhealthy: count reaches failure_threshold<br/>🔔 NodeDown
+    Failing --> Healthy: probe succeeds, count resets
+
+    Unhealthy --> Unhealthy: probe fails, count keeps rising (silent)
+    Unhealthy --> Healthy: one probe succeeds<br/>🔔 NodeRecovered
+```
+
+Two consequences of the shape above:
+
+- **Recovery is instant, failure is debounced.** One success is enough to clear a
+  node, but `failure_threshold` failures are needed to condemn it. The asymmetry
+  is deliberate: a false recovery is corrected on the next round, a false page is
+  not.
+- **No repeat alerts.** `Unhealthy → Unhealthy` emits nothing, which is what stops
+  a long outage from paging every round.
+
+### Region state machine
+
+The state here *is* the row in `region_alerts`. A row existing means the outage
+condition is currently holding; deleting the row is how the counter resets.
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> NoRow
+
+    state "NoRow<br/>no row in region_alerts" as NoRow
+    state "Accumulating<br/>row exists, alerted=false" as Accumulating
+    state "Alerted<br/>row exists, alerted=true" as Alerted
+
+    NoRow --> Accumulating: condition holds, count=1
+    Accumulating --> Accumulating: still holds, count++
+    Accumulating --> Alerted: count reaches region_failure_threshold<br/>🔔 RegionDown
+    Accumulating --> NoRow: condition lifts, or region emptied<br/>(silent -- never alerted)
+
+    Alerted --> Alerted: still holds, count++ (silent)
+    Alerted --> NoRow: condition lifts, row deleted<br/>🔔 RegionRecovered
+    Alerted --> NoRow: region has no nodes left<br/>(silent -- pruned)
+```
+
+The `Accumulating → NoRow` edge is the flapping filter: a region that breaches for
+one or two rounds and then settles is cleaned up without anyone hearing about it.
+The `alerted` flag exists purely to distinguish that edge from
+`Alerted → NoRow` — you must not announce a recovery for an outage you never
+announced.
+
+The condition on every edge labelled "condition holds" is the same predicate,
+`isBreaching`, and it requires **both** bounds at once:
+
+```
+unhealthy nodes / total nodes  >  region_down_threshold %
+              AND
+     distinct affected customers  >  region_min_customers
+```
+
+Requiring both is what separates "a datacenter is in trouble" from "one customer's
+fleet is having a bad day".
+
 ## Two layers of debounce
 
 These stack, and confusing them is easy:
