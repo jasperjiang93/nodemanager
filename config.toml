@@ -1,0 +1,59 @@
+[general]
+log_level = "info"
+env = "dev"
+
+[database]
+url = "postgresql://postgres:pass@localhost:5432/shadeform?sslmode=disable"
+
+[alerting]
+# --- node level ---
+
+# Seconds to wait AFTER a full round finishes before starting the next one, so
+# rounds never overlap no matter how long one takes.
+health_check_interval = 10
+# Consecutive failed probes before a node is marked unhealthy. This is the
+# per-node debounce: a single dropped packet must not page anyone. At a 60s
+# interval this means a genuinely dead node is detected in 5 minutes.
+failure_threshold = 2
+# Per-probe timeout in seconds. MUST be > 0: the value goes straight into
+# context.WithTimeout, and 0 produces an already-expired context, which makes
+# every probe fail instantly and silently bypasses the prober entirely.
+check_timeout = 2
+# Cap on probes running at once. This is what bounds round duration:
+# ceil(5000 nodes / 1000) x 2s timeout = 10s worst case, well inside the interval.
+max_concurrency = 1000
+
+# --- region level ---
+
+# Percentage of a region's nodes that must be unhealthy, compared strictly
+# (> 30%, not >=). The denominator is nodes, not customers.
+region_down_threshold = 30
+# Number of distinct customers a region outage must affect, also compared
+# strictly -- so 3 here means at least 4 customers. Filters out a region where
+# one customer's fleet is down for reasons of their own.
+region_min_customers = 3
+# Consecutive rounds both conditions above must hold before the region alert
+# fires. This is the region-level debounce and it STACKS on failure_threshold:
+# 5 rounds to flip the nodes + 3 rounds of the condition holding = 7 minutes to
+# a region alert. Setting this to 0 silently disables the debounce entirely.
+region_failure_threshold = 3
+
+[simulation]
+# Healthy regions just tick over with background noise: at 0.05, the odds of one
+# node failing 5 rounds in a row are ~3e-7, so healthy regions never alert.
+base_failure_rate = 0.05
+# An outage region fails hard: 0.95^5 = 0.77, so ~77% of its nodes go unhealthy,
+# comfortably past the 30% bound.
+outage_failure_rate = 0.95
+# ~2% of 500 regions = ~10 regions in outage at any time.
+outage_rate = 0.02
+# Fraction of failures that hang until check_timeout instead of refusing fast.
+# A truly dead machine black-holes packets, so most failures should hang; only a
+# live host with a closed port refuses quickly. At 0.8 roughly 270 of 5000 probes
+# hang each round, which is what actually exercises check_timeout and makes
+# probes occupy a concurrency slot. Round duration goes from ~125ms to ~2s.
+hang_rate = 0.8
+# 15 minutes per phase. A region alert needs 5 rounds to flip its nodes plus 3
+# rounds of the condition holding = 7 minutes at a 60s interval, so a 15 minute
+# outage trips the alert and then recovers -- both paths get exercised.
+phase_duration = 900

@@ -1,0 +1,2 @@
+DROP TABLE IF EXISTS region_alerts;
+DROP TABLE IF EXISTS nodes;
